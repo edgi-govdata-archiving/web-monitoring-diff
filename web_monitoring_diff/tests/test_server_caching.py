@@ -2,77 +2,65 @@
 Tests for the server caching layer (web_monitoring_diff.server.cache).
 
 These tests exercise the cache module in isolation using dogpile.cache's
-in-memory backend, so no Redis instance is required.  They also include
+in-memory backend, so no Redis instance is required. They also include
 integration-style tests that verify the full server request path hits the
 cache correctly.
 """
 
+import asyncio
 import json
-import unittest
-import pytest
+import pickle
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
-# Skip all tests in this file if the optional cache package is not installed.
-pytest.importorskip("dogpile.cache")
-
+import pytest
+from dogpile.cache import make_region
+from dogpile.cache.api import NO_VALUE
 from tornado.testing import AsyncHTTPTestCase
 
 import web_monitoring_diff.server.server as df
 from web_monitoring_diff.server import cache as cache_module
 from web_monitoring_diff.server.cache import (
     CachedResponse,
-    make_response_cache_key,
     make_diff_cache_key,
-    _serialize,
-    _deserialize,
+    make_response_cache_key,
 )
 from web_monitoring_diff.server.mock_http import MockResponse
 
-
-# ---------------------------------------------------------------------------
-# Helpers shared by unit and integration tests
-# ---------------------------------------------------------------------------
 
 def fixture_path(name):
     return Path(__file__).resolve().parent / 'fixtures' / name
 
 
-def _make_memory_region(expiration=60):
-    """
-    Return a fresh dogpile.cache in-memory region for testing.
-    """
-    from dogpile.cache import make_region
+@pytest.fixture
+def memory_region():
+    """A fresh dogpile.cache in-memory region."""
     return make_region().configure(
         'dogpile.cache.memory',
-        expiration_time=expiration,
+        expiration_time=60,
         arguments={'cache_size': 100},
     )
 
 
-def _mock_region():
-    """
-    Return a simple dict-backed fake region (no dogpile.cache required).
-    """
-    class _FakeRegion:
-        def __init__(self):
-            self._store = {}
+@pytest.fixture
+def response_region(memory_region, monkeypatch):
+    monkeypatch.setattr(cache_module, '_get_response_region',
+                        lambda: memory_region)
+    return memory_region
 
-        def get(self, key):
-            from dogpile.cache.api import NO_VALUE
-            return self._store.get(key, NO_VALUE)
 
-        def set(self, key, value):
-            self._store[key] = value
-
-    return _FakeRegion()
+@pytest.fixture
+def diff_region(memory_region, monkeypatch):
+    monkeypatch.setattr(cache_module, '_get_diff_region',
+                        lambda: memory_region)
+    return memory_region
 
 
 # ---------------------------------------------------------------------------
 # Unit tests – cache module in isolation
 # ---------------------------------------------------------------------------
 
-class TestCacheKeys(unittest.TestCase):
+class TestCacheKeys:
     def test_response_key_is_stable(self):
         url = 'https://example.org/page'
         assert make_response_cache_key(url) == make_response_cache_key(url)
@@ -92,15 +80,13 @@ class TestCacheKeys(unittest.TestCase):
         assert k1 == k2
 
     def test_diff_key_differs_for_different_differs(self):
-        params = {}
-        k1 = make_diff_cache_key('html_token', 'http://a', 'http://b', params)
-        k2 = make_diff_cache_key('html_source_dmp', 'http://a', 'http://b', params)
+        k1 = make_diff_cache_key('html_token', 'http://a', 'http://b', {})
+        k2 = make_diff_cache_key('html_source_dmp', 'http://a', 'http://b', {})
         assert k1 != k2
 
     def test_diff_key_differs_for_different_urls(self):
-        params = {}
-        k1 = make_diff_cache_key('html_token', 'http://a', 'http://b', params)
-        k2 = make_diff_cache_key('html_token', 'http://a', 'http://c', params)
+        k1 = make_diff_cache_key('html_token', 'http://a', 'http://b', {})
+        k2 = make_diff_cache_key('html_token', 'http://a', 'http://c', {})
         assert k1 != k2
 
     def test_diff_key_params_order_independent(self):
@@ -110,11 +96,10 @@ class TestCacheKeys(unittest.TestCase):
         assert k1 == k2
 
     def test_diff_key_has_prefix(self):
-        key = make_diff_cache_key('d', 'a', 'b', {})
-        assert key.startswith('diff:')
+        assert make_diff_cache_key('d', 'a', 'b', {}).startswith('diff:')
 
 
-class TestCachedResponse(unittest.TestCase):
+class TestCachedResponse:
     def test_body_and_headers_round_trip(self):
         body = b'<html>hello</html>'
         headers = {'Content-Type': 'text/html', 'X-Custom': 'value'}
@@ -126,116 +111,106 @@ class TestCachedResponse(unittest.TestCase):
         resp = CachedResponse('https://example.org', b'', {})
         assert resp.request.url == 'https://example.org'
 
-    def test_serialization_round_trip(self):
-        resp = CachedResponse('https://example.org', b'hello', {'CT': 'text/plain'})
-        data = _serialize(resp)
-        restored = _deserialize(data)
+    def test_json_serialization_round_trip(self):
+        resp = CachedResponse('https://example.org', b'\x00\xffhello',
+                              {'CT': 'text/plain'})
+        restored = CachedResponse.from_json(resp.to_json())
         assert restored.url == resp.url
         assert restored.body == resp.body
         assert restored.headers == resp.headers
 
 
-class TestGetCacheResponse(unittest.TestCase):
-    """
-    Tests for get_cached_response / cache_response using patched regions.
-    """
-
-    def setUp(self):
-        # Reset module-level singletons before each test.
-        cache_module._response_region = None
-        cache_module._diff_region = None
-
-    def test_miss_returns_none(self):
-        region = _mock_region()
-        with patch.object(cache_module, '_get_response_region', return_value=region):
-            result = cache_module.get_cached_response('https://example.org/miss')
+class TestResponseCache:
+    def test_miss_returns_none(self, response_region):
+        result = asyncio.run(
+            cache_module.get_cached_response('https://example.org/miss'))
         assert result is None
 
-    def test_hit_returns_cached_response(self):
-        region = _mock_region()
+    def test_hit_returns_cached_response(self, response_region):
         url = 'https://example.org/hit'
         original = CachedResponse(url, b'data', {'CT': 'text/html'})
-        region.set(make_response_cache_key(url), _serialize(original))
+        response_region.set(make_response_cache_key(url), original.to_json())
 
-        with patch.object(cache_module, '_get_response_region', return_value=region):
-            result = cache_module.get_cached_response(url)
+        result = asyncio.run(cache_module.get_cached_response(url))
 
         assert result is not None
         assert result.body == b'data'
 
-    def test_cache_response_stores_value(self):
-        region = _mock_region()
+    def test_cache_response_stores_value(self, response_region):
         url = 'https://example.org/store'
         mock_resp = MockResponse(url, b'<html>test</html>')
 
-        with patch.object(cache_module, '_get_response_region', return_value=region):
-            cache_module.cache_response(url, mock_resp)
-            result = cache_module.get_cached_response(url)
+        asyncio.run(cache_module.cache_response(url, mock_resp))
+        result = asyncio.run(cache_module.get_cached_response(url))
 
         assert result is not None
         assert result.body == b'<html>test</html>'
 
-    def test_error_in_region_is_silenced(self):
-        """
-        Cache errors should never propagate to the caller.
-        """
+    def test_pickled_value_is_not_deserialized(self, response_region):
+        """A compromised cache must not be able to inject pickled objects."""
+        url = 'https://example.org/evil'
+        evil = CachedResponse(url, b'data', {})
+        response_region.set(make_response_cache_key(url), pickle.dumps(evil))
+
+        result = asyncio.run(cache_module.get_cached_response(url))
+
+        assert result is None
+
+    def test_error_in_region_is_silenced(self, monkeypatch):
+        """Cache errors should never propagate to the caller."""
         broken_region = MagicMock()
         broken_region.get.side_effect = RuntimeError('Redis is down')
+        monkeypatch.setattr(cache_module, '_get_response_region',
+                            lambda: broken_region)
 
-        with patch.object(cache_module, '_get_response_region', return_value=broken_region):
-            result = cache_module.get_cached_response('https://example.org')
-        # Should return None, not raise.
+        result = asyncio.run(
+            cache_module.get_cached_response('https://example.org'))
+
         assert result is None
 
-    def test_cache_response_error_is_silenced(self):
+    def test_cache_response_error_is_silenced(self, monkeypatch):
         broken_region = MagicMock()
         broken_region.set.side_effect = RuntimeError('Redis is down')
+        monkeypatch.setattr(cache_module, '_get_response_region',
+                            lambda: broken_region)
         mock_resp = MockResponse('https://example.org', b'data')
 
-        with patch.object(cache_module, '_get_response_region', return_value=broken_region):
-            # Should not raise.
-            cache_module.cache_response('https://example.org', mock_resp)
+        # Should not raise.
+        asyncio.run(
+            cache_module.cache_response('https://example.org', mock_resp))
 
 
-class TestDiffCache(unittest.TestCase):
-    def setUp(self):
-        cache_module._response_region = None
-        cache_module._diff_region = None
-
-    def test_miss_returns_none(self):
-        region = _mock_region()
-        with patch.object(cache_module, '_get_diff_region', return_value=region):
-            result = cache_module.get_cached_diff('d', 'a', 'b', {})
+class TestDiffCache:
+    def test_miss_returns_none(self, diff_region):
+        result = asyncio.run(cache_module.get_cached_diff('d', 'a', 'b', {}))
         assert result is None
 
-    def test_hit_returns_result(self):
-        region = _mock_region()
+    def test_hit_returns_result(self, diff_region):
         diff_result = {'change_count': 3, 'diff': []}
         key = make_diff_cache_key('html_token', 'http://a', 'http://b', {})
-        region.set(key, _serialize(diff_result))
+        diff_region.set(key, json.dumps(diff_result).encode('utf-8'))
 
-        with patch.object(cache_module, '_get_diff_region', return_value=region):
-            result = cache_module.get_cached_diff('html_token', 'http://a', 'http://b', {})
-
-        assert result == diff_result
-
-    def test_cache_diff_stores_value(self):
-        region = _mock_region()
-        diff_result = {'change_count': 0}
-
-        with patch.object(cache_module, '_get_diff_region', return_value=region):
-            cache_module.cache_diff('d', 'a', 'b', {}, diff_result)
-            result = cache_module.get_cached_diff('d', 'a', 'b', {})
+        result = asyncio.run(cache_module.get_cached_diff(
+            'html_token', 'http://a', 'http://b', {}))
 
         assert result == diff_result
 
-    def test_diff_cache_disabled_when_expiration_is_zero(self):
-        """Setting CACHE_DIFF_EXPIRATION_SECONDS=0 disables diff caching."""
-        with patch.object(cache_module, 'CACHE_DIFF_EXPIRATION_SECONDS', 0):
-            region = _mock_region()
-            with patch.object(cache_module, '_get_diff_region', return_value=region):
-                cache_module.cache_diff('d', 'a', 'b', {}, {'x': 1})
-                result = cache_module.get_cached_diff('d', 'a', 'b', {})
+    def test_cache_diff_stores_value(self, diff_region):
+        asyncio.run(cache_module.cache_diff('d', 'a', 'b', {},
+                                            {'change_count': 0}))
+        result = asyncio.run(cache_module.get_cached_diff('d', 'a', 'b', {}))
+
+        assert result == {'change_count': 0}
+
+    def test_null_backend_disables_caching(self, monkeypatch):
+        """An expiration of 0 configures the null backend, storing nothing."""
+        null_region = cache_module._make_region('test-null', 0)
+        monkeypatch.setattr(cache_module, '_get_diff_region',
+                            lambda: null_region)
+
+        asyncio.run(cache_module.cache_diff('d', 'a', 'b', {}, {'x': 1}))
+        result = asyncio.run(cache_module.get_cached_diff('d', 'a', 'b', {}))
+
         assert result is None
 
 
@@ -245,12 +220,12 @@ class TestDiffCache(unittest.TestCase):
 
 def mock_http_client_decorator(test_func):
     """
-    Replaces the server's HTTP client with a MockAsyncHttpClient (re-use the
-    helper already defined in test_server_exc_handling.py).
+    Replaces the server's HTTP client with a mock async HTTP client.
     """
     import re
     from io import BytesIO
-    from tornado.httpclient import HTTPResponse, AsyncHTTPClient
+
+    from tornado.httpclient import AsyncHTTPClient, HTTPResponse
     from tornado.httputil import HTTPHeaders
 
     class SimpleMockClient(AsyncHTTPClient):
@@ -267,7 +242,8 @@ def mock_http_client_decorator(test_func):
                 if re.search(pattern, request.url):
                     buf = BytesIO(body)
                     headers = HTTPHeaders({'Content-Type': 'text/html'})
-                    callback(HTTPResponse(request, code, buffer=buf, headers=headers))
+                    callback(HTTPResponse(request, code, buffer=buf,
+                                          headers=headers))
                     return
             raise ValueError(f'No stub for {request.url}')
 
@@ -279,41 +255,35 @@ def mock_http_client_decorator(test_func):
     return wrapper
 
 
+def _memory_region(expiration=3600):
+    return make_region().configure(
+        'dogpile.cache.memory',
+        expiration_time=expiration,
+        arguments={'cache_size': 200},
+    )
+
+
 class DiffServerCachingIntegrationTest(AsyncHTTPTestCase):
 
     def get_app(self):
         return df.make_app()
 
-    def setUp(self):
-        super().setUp()
-        # Reset module-level cache region singletons so each test starts fresh.
-        cache_module._response_region = None
-        cache_module._diff_region = None
-
-    def _make_memory_region_for_test(self, expiration=3600):
-        from dogpile.cache import make_region
-        return make_region().configure(
-            'dogpile.cache.memory',
-            expiration_time=expiration,
-            arguments={'cache_size': 200},
-        )
-
     @mock_http_client_decorator
     def test_response_cache_prevents_second_upstream_fetch(self, mock_client):
         """
-        When the same URL appears in two successive diff requests (e.g. a user
-        switching from html_token to html_source_dmp), the upstream server
-        should only be contacted once.
+        When the same URL appears in two successive diff requests (e.g. a
+        user switching from html_token to html_source_dmp), the upstream
+        server should only be contacted once.
         """
         url_a = 'https://example.org/page-a'
         url_b = 'https://example.org/page-b'
         mock_client.respond_to(r'page-a', body=b'<html>A</html>')
         mock_client.respond_to(r'page-b', body=b'<html>B</html>')
 
-        region = self._make_memory_region_for_test()
-        with patch.object(cache_module, '_get_response_region', return_value=region), \
+        with patch.object(cache_module, '_get_response_region',
+                          return_value=_memory_region()), \
              patch.object(cache_module, '_get_diff_region',
-                          return_value=self._make_memory_region_for_test()):
+                          return_value=_memory_region()):
 
             # First request – fetches both URLs.
             r1 = self.fetch(f'/identical_bytes?a={url_a}&b={url_b}')
@@ -321,78 +291,94 @@ class DiffServerCachingIntegrationTest(AsyncHTTPTestCase):
             calls_after_first = mock_client.call_count
             assert calls_after_first == 2  # both URLs fetched
 
-            # Second request with same URLs – should serve from response cache.
+            # Second request with same URLs – served from response cache.
             r2 = self.fetch(f'/html_source_dmp?a={url_a}&b={url_b}')
             assert r2.code == 200
-            assert mock_client.call_count == calls_after_first  # no new upstream calls
+            assert mock_client.call_count == calls_after_first
 
     @mock_http_client_decorator
     def test_diff_cache_prevents_second_diff_computation(self, mock_client):
         """
         Identical diff requests should return the cached result without
-        re-running the diff function.
+        fetching upstream content again.
         """
         url_a = 'https://example.org/page-a'
         url_b = 'https://example.org/page-b'
         mock_client.respond_to(r'page-a', body=b'<html>A</html>')
         mock_client.respond_to(r'page-b', body=b'<html>B</html>')
 
-        diff_region = self._make_memory_region_for_test()
-        resp_region = self._make_memory_region_for_test()
-
-        with patch.object(cache_module, '_get_response_region', return_value=resp_region), \
-             patch.object(cache_module, '_get_diff_region', return_value=diff_region):
+        with patch.object(cache_module, '_get_response_region',
+                          return_value=_memory_region()), \
+             patch.object(cache_module, '_get_diff_region',
+                          return_value=_memory_region()):
 
             r1 = self.fetch(f'/identical_bytes?a={url_a}&b={url_b}')
             assert r1.code == 200
-            body1 = json.loads(r1.body)
+            calls_after_first = mock_client.call_count
 
             r2 = self.fetch(f'/identical_bytes?a={url_a}&b={url_b}')
             assert r2.code == 200
-            body2 = json.loads(r2.body)
-
-            # Both responses should carry the same diff payload.
-            assert body1['type'] == body2['type']
+            assert mock_client.call_count == calls_after_first
+            assert json.loads(r1.body)['type'] == json.loads(r2.body)['type']
 
     @mock_http_client_decorator
-    def test_diff_cache_disabled_when_expiration_zero(self, mock_client):
-        """Setting CACHE_DIFF_EXPIRATION_SECONDS=0 should skip diff caching."""
+    def test_cached_response_still_validates_hash(self, mock_client):
+        """A hash mismatch must be reported even for cached content."""
         url_a = 'https://example.org/page-a'
         url_b = 'https://example.org/page-b'
         mock_client.respond_to(r'page-a', body=b'<html>A</html>')
         mock_client.respond_to(r'page-b', body=b'<html>B</html>')
 
-        with patch.object(cache_module, 'CACHE_DIFF_EXPIRATION_SECONDS', 0), \
-             patch.object(cache_module, '_get_response_region',
-                          return_value=self._make_memory_region_for_test()), \
+        with patch.object(cache_module, '_get_response_region',
+                          return_value=_memory_region()), \
              patch.object(cache_module, '_get_diff_region',
-                          return_value=self._make_memory_region_for_test()):
+                          return_value=_memory_region()):
 
             r1 = self.fetch(f'/identical_bytes?a={url_a}&b={url_b}')
-            r2 = self.fetch(f'/identical_bytes?a={url_a}&b={url_b}')
-            # Both should succeed; the key thing is no error is raised.
             assert r1.code == 200
-            assert r2.code == 200
+
+            wrong_hash = '0' * 64
+            r2 = self.fetch(
+                f'/html_source_dmp?a={url_a}&b={url_b}&a_hash={wrong_hash}')
+            assert r2.code == 502
+
+    @mock_http_client_decorator
+    def test_pass_headers_requests_are_not_cached(self, mock_client):
+        """
+        Responses fetched with passed-through headers (e.g. cookies) may
+        depend on header values, so they must never enter the cache.
+        """
+        url_a = 'https://example.org/page-a'
+        url_b = 'https://example.org/page-b'
+        mock_client.respond_to(r'page-a', body=b'<html>A</html>')
+        mock_client.respond_to(r'page-b', body=b'<html>B</html>')
+
+        response_region = _memory_region()
+        with patch.object(cache_module, '_get_response_region',
+                          return_value=response_region), \
+             patch.object(cache_module, '_get_diff_region',
+                          return_value=_memory_region()):
+
+            r1 = self.fetch(
+                f'/identical_bytes?a={url_a}&b={url_b}&pass_headers=Cookie',
+                headers={'Cookie': 'session=secret'})
+            assert r1.code == 200
+            assert (response_region.get(make_response_cache_key(url_a))
+                    is NO_VALUE)
 
     def test_file_urls_are_not_cached(self):
         """
-        Responses from file:// URLs must not be stored in the response cache
-        (it only makes sense to cache HTTP responses).
+        Responses from file:// URLs must not be stored in the response
+        cache (it only makes sense to cache HTTP responses).
         """
-        region = self._make_memory_region_for_test()
-        with patch.object(cache_module, '_get_response_region', return_value=region), \
+        region = _memory_region()
+        with patch.object(cache_module, '_get_response_region',
+                          return_value=region), \
              patch.object(cache_module, '_get_diff_region',
-                          return_value=self._make_memory_region_for_test()):
+                          return_value=_memory_region()):
 
             path = fixture_path('empty.txt')
             url = f'file://{path}'
-            # Trigger a diff using local files.
-            response = self.fetch(
-                f'/identical_bytes?a={url}&b={url}')
+            response = self.fetch(f'/identical_bytes?a={url}&b={url}')
             assert response.code == 200
-
-            # The response cache region should be empty because we only cache
-            # HTTP/HTTPS URLs.
-            from dogpile.cache.api import NO_VALUE
-            cache_key = make_response_cache_key(url)
-            assert region.get(cache_key) is NO_VALUE
+            assert region.get(make_response_cache_key(url)) is NO_VALUE
