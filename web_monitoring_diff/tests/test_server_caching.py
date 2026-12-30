@@ -111,6 +111,13 @@ class TestCachedResponse:
         resp = CachedResponse('https://example.org', b'', {})
         assert resp.request.url == 'https://example.org'
 
+    def test_header_names_are_normalised(self):
+        # Upstream servers may send lower-case header names (HTTP/2);
+        # lookups must behave like Tornado's case-insensitive headers.
+        resp = CachedResponse('https://example.org', b'',
+                              {'content-type': 'text/html'})
+        assert resp.headers.get('Content-Type') == 'text/html'
+
     def test_json_serialization_round_trip(self):
         resp = CachedResponse('https://example.org', b'\x00\xffhello',
                               {'CT': 'text/plain'})
@@ -382,3 +389,55 @@ class DiffServerCachingIntegrationTest(AsyncHTTPTestCase):
             response = self.fetch(f'/identical_bytes?a={url}&b={url}')
             assert response.code == 200
             assert region.get(make_response_cache_key(url)) is NO_VALUE
+
+
+class TestRegionSerialization:
+    """dogpile's Redis backend defaults to pickle; ours must not."""
+
+    def test_serializer_round_trip_is_json(self):
+        payload = json.dumps({'x': 1}).encode('utf-8')
+        data = cache_module._serialize_value(payload)
+        assert data == payload
+        assert cache_module._deserialize_value(data) == payload
+
+    def test_deserializer_rejects_pickle(self):
+        from dogpile.cache.api import CantDeserializeException
+
+        evil = pickle.dumps({'x': 1})
+        with pytest.raises(CantDeserializeException):
+            cache_module._deserialize_value(evil)
+
+    def test_redis_region_uses_json_serializer_and_timeouts(self, monkeypatch):
+        monkeypatch.setattr(cache_module, 'CACHE_REDIS_URL',
+                            'redis://localhost:6379/0')
+        region = cache_module._make_region('test-redis', 60)
+        assert region.serializer is cache_module._serialize_value
+        assert region.deserializer is cache_module._deserialize_value
+        assert region.backend.socket_timeout == 2
+        assert region.backend.socket_connect_timeout == 2
+        assert region.backend.redis_expiration_time == 60
+
+    def test_negative_expiration_disables_caching(self, monkeypatch):
+        null_region = cache_module._make_region('test-negative', -5)
+        monkeypatch.setattr(cache_module, '_get_diff_region',
+                            lambda: null_region)
+        asyncio.run(cache_module.cache_diff('d', 'a', 'b', {}, {'x': 1}))
+        result = asyncio.run(cache_module.get_cached_diff('d', 'a', 'b', {}))
+        assert result is None
+
+
+class TestBoundedCacheDict:
+    def test_evicts_oldest_beyond_max_size(self):
+        cache = cache_module._BoundedCacheDict(max_size=2)
+        cache['a'] = 1
+        cache['b'] = 2
+        cache['c'] = 3
+        assert list(cache.keys()) == ['b', 'c']
+
+    def test_get_refreshes_recency(self):
+        cache = cache_module._BoundedCacheDict(max_size=2)
+        cache['a'] = 1
+        cache['b'] = 2
+        assert cache.get('a') == 1
+        cache['c'] = 3
+        assert list(cache.keys()) == ['a', 'c']

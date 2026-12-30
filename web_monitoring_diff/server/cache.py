@@ -46,9 +46,11 @@ import hashlib
 import json
 import logging
 import os
+import threading
+from collections import OrderedDict
 
 from dogpile.cache import make_region
-from dogpile.cache.api import NO_VALUE
+from dogpile.cache.api import NO_VALUE, CantDeserializeException
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +76,14 @@ class CachedResponse:
     def __init__(self, url, body, headers):
         self.url = url
         self.body = body
-        self.headers = {str(key): str(value)
-                        for key, value in dict(headers or {}).items()}
+        # Normalise header names (e.g. "content-type" -> "Content-Type")
+        # so lookups behave the same as Tornado's case-insensitive
+        # HTTPHeaders, which fresh responses carry.
+        self.headers = {
+            '-'.join(part.capitalize() for part in str(key).split('-')):
+                str(value)
+            for key, value in dict(headers or {}).items()
+        }
 
     class _FakeRequest:
         __slots__ = ('url',)
@@ -104,38 +112,104 @@ class CachedResponse:
         )
 
 
+def _serialize_value(payload):
+    """Serialize a cached value for dogpile's byte-oriented backends.
+
+    dogpile's Redis backend defaults to pickle, which would defeat the
+    JSON serialization above: a compromised cache could then achieve
+    code execution here. Our payloads are already JSON bytes, so they
+    are stored as-is. dogpile itself prepends its metadata as JSON.
+    """
+    if not isinstance(payload, bytes):
+        raise TypeError(f'cache payloads must be bytes, not {type(payload)}')
+    return payload
+
+
+def _deserialize_value(data):
+    try:
+        # Validate that the stored value really is JSON. Anything else
+        # (e.g. a pickle written by an older version, or injected into
+        # the cache) is treated as a cache miss, never deserialized.
+        json.loads(data)
+    except ValueError as exc:
+        raise CantDeserializeException(str(exc)) from exc
+    return data
+
+
+class _BoundedCacheDict(OrderedDict):
+    """An OrderedDict with a maximum size, evicting oldest entries.
+
+    dogpile's in-memory backend has no size management of its own (the
+    ``cache_size`` argument it is sometimes given is ignored), so
+    without this the cache would grow without bound.
+    """
+
+    def __init__(self, max_size):
+        super().__init__()
+        self.max_size = max_size
+        self._lock = threading.Lock()
+
+    def get(self, key, default=None):
+        with self._lock:
+            value = super().get(key, default)
+            if value is not default:
+                self.move_to_end(key)
+            return value
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            super().__setitem__(key, value)
+            self.move_to_end(key)
+            while len(self) > self.max_size:
+                self.popitem(last=False)
+
+
 def _make_region(name, expiration_seconds):
     """Configure and return a dogpile.cache region."""
-    if expiration_seconds == 0:
+    if expiration_seconds <= 0:
         # Caching disabled: the null backend stores nothing.
         return make_region(name=name).configure('dogpile.cache.null')
+
+    region = make_region(name=name, serializer=_serialize_value,
+                         deserializer=_deserialize_value)
 
     if CACHE_REDIS_URL:
         logger.info('Cache "%s" using Redis backend (TTL %ds)',
                     name, expiration_seconds)
-        return make_region(name=name).configure(
+        return region.configure(
             'dogpile.cache.redis',
             expiration_time=expiration_seconds,
-            arguments={'url': CACHE_REDIS_URL},
+            arguments={
+                'url': CACHE_REDIS_URL,
+                # Expire keys in Redis itself, not just logically in
+                # dogpile, so stale entries do not accumulate forever.
+                'redis_expiration_time': expiration_seconds,
+                # A stalled Redis must not hang requests (or the
+                # threads serving them) indefinitely.
+                'socket_timeout': 2,
+                'socket_connect_timeout': 2,
+            },
         )
 
     logger.info('Cache "%s" using in-memory backend (max size %d, TTL %ds)',
                 name, CACHE_MAX_SIZE, expiration_seconds)
-    return make_region(name=name).configure(
+    return region.configure(
         'dogpile.cache.memory',
         expiration_time=expiration_seconds,
-        arguments={'cache_size': CACHE_MAX_SIZE},
+        arguments={'cache_dict': _BoundedCacheDict(CACHE_MAX_SIZE)},
     )
 
 
 # Lazily-created singletons, keyed by region name.
 _regions = {}
+_regions_lock = threading.Lock()
 
 
 def _get_region(name, expiration_seconds):
-    if name not in _regions:
-        _regions[name] = _make_region(name, expiration_seconds)
-    return _regions[name]
+    with _regions_lock:
+        if name not in _regions:
+            _regions[name] = _make_region(name, expiration_seconds)
+        return _regions[name]
 
 
 # Thin wrappers used as interception points in tests.
@@ -160,8 +234,8 @@ def _cache_get(region_getter, key, label):
             return None
         logger.debug('%s cache HIT for %s', label, key)
         return raw
-    except Exception:
-        logger.exception('Error reading from %s cache', label.lower())
+    except Exception as exc:
+        logger.warning('Error reading from %s cache: %s', label.lower(), exc)
         return None
 
 
@@ -170,8 +244,8 @@ def _cache_set(region_getter, key, value, label):
     try:
         region_getter().set(key, value)
         logger.debug('%s cache SET for %s', label, key)
-    except Exception:
-        logger.exception('Error writing to %s cache', label.lower())
+    except Exception as exc:
+        logger.warning('Error writing to %s cache: %s', label.lower(), exc)
 
 
 def make_response_cache_key(url):
@@ -194,7 +268,7 @@ def _get_cached_response(url):
     try:
         return CachedResponse.from_json(raw)
     except (ValueError, KeyError, TypeError):
-        logger.exception('Discarding malformed cached response for %s', url)
+        logger.warning('Discarding malformed cached response for %s', url)
         return None
 
 
@@ -222,7 +296,7 @@ def _get_cached_diff(differ_name, a_url, b_url, extra_params):
     try:
         result = json.loads(raw)
     except ValueError:
-        logger.exception('Discarding malformed cached diff result')
+        logger.warning('Discarding malformed cached diff result')
         return None
     return result if isinstance(result, dict) else None
 
@@ -238,7 +312,7 @@ async def cache_diff(differ_name, a_url, b_url, extra_params, result):
     try:
         serialized = json.dumps(result).encode('utf-8')
     except (TypeError, ValueError):
-        logger.exception('Diff result is not JSON-serializable; not caching')
+        logger.warning('Diff result is not JSON-serializable; not caching')
         return
     await asyncio.to_thread(
         _cache_set, _get_diff_region,
