@@ -441,3 +441,17 @@ class TestBoundedCacheDict:
         assert cache.get('a') == 1
         cache['c'] = 3
         assert list(cache.keys()) == ['a', 'c']
+
+
+class TestEnvParsing:
+    def test_invalid_env_value_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv('CACHE_TEST_VALUE', 'not-a-number')
+        assert cache_module._env_int('CACHE_TEST_VALUE', 42) == 42
+
+    def test_valid_env_value_is_used(self, monkeypatch):
+        monkeypatch.setenv('CACHE_TEST_VALUE', '7')
+        assert cache_module._env_int('CACHE_TEST_VALUE', 42) == 7
+
+    def test_missing_env_value_uses_default(self, monkeypatch):
+        monkeypatch.delenv('CACHE_TEST_VALUE', raising=False)
+        assert cache_module._env_int('CACHE_TEST_VALUE', 42) == 42

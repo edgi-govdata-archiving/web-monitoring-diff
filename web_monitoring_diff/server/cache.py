@@ -54,12 +54,24 @@ from dogpile.cache.api import NO_VALUE, CantDeserializeException
 
 logger = logging.getLogger(__name__)
 
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning('Ignoring invalid %s=%r; using default %d',
+                       name, raw, default)
+        return default
+
+
 CACHE_REDIS_URL = os.environ.get('CACHE_REDIS_URL', '')
-CACHE_RESPONSE_EXPIRATION_SECONDS = int(
-    os.environ.get('CACHE_RESPONSE_EXPIRATION_SECONDS', 3600))
-CACHE_DIFF_EXPIRATION_SECONDS = int(
-    os.environ.get('CACHE_DIFF_EXPIRATION_SECONDS', 86400))
-CACHE_MAX_SIZE = int(os.environ.get('CACHE_MAX_SIZE', 500))
+CACHE_RESPONSE_EXPIRATION_SECONDS = _env_int(
+    'CACHE_RESPONSE_EXPIRATION_SECONDS', 3600)
+CACHE_DIFF_EXPIRATION_SECONDS = _env_int(
+    'CACHE_DIFF_EXPIRATION_SECONDS', 86400)
+CACHE_MAX_SIZE = _env_int('CACHE_MAX_SIZE', 500)
 
 
 class CachedResponse:
