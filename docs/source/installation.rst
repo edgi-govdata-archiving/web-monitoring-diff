@@ -65,19 +65,25 @@ Installation
 
   If using a different package manager, check the `requirements-experimental.txt file <https://github.com/edgi-govdata-archiving/web-monitoring-diff/blob/main/requirements-experimental.txt>`_ and install each of the listed packages.
 
-4. **(Optional) Install cChardet.** If you are using the diff *server* and want high-performance character encoding detection, install `cchardet`_. Note that it only supports Python 3.10 at the time of this writing. An alpha release supports up to Python 3.12. Its current maintenance status is unclear.
-
-  In Python 3.10:
+4. **(Optional) Install cChardet.** If you are using the diff *server* and want high-performance character encoding detection, install `cchardet`_.
 
   .. code-block:: bash
 
     pip install cchardet
 
-  In Python 3.11 or 3.12:
+  **Chardet licensing concerns:** If ``cchardet`` is not installed, the server will fall back to using ``chardet``. Version 7 of Chardet caused some controversy by changing its license without consulting earlier contributors. It was also a complete re-write using an LLM. Web-monitoring-diff attempts to be compatible with whatever version of Chardet you choose to use, but that also means most tools will automatically install the newest version.
+
+  If you’d like to install the server with a version of Chardet from before the licensing controversy, you can run:
 
   .. code-block:: bash
 
-    pip install cchardet==2.2.0a2
+    pip install 'web-monitoring-diff[server]' 'chardet <7' --no-binary lxml
+
+  Or if you’ve already installed the server and want to adjust Chardet later:
+
+  .. code-block:: bash
+
+    pip install 'chardet <7'
 
 
 .. _pyenv: https://github.com/pyenv/pyenv
