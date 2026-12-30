@@ -26,6 +26,12 @@ import tornado.web
 import traceback
 import web_monitoring_diff
 from .mock_http import MockResponse
+from .cache import (
+    get_cached_response,
+    cache_response,
+    get_cached_diff,
+    cache_diff,
+)
 from .errors import PublicError
 from .sentry import SentryProcessPoolExecutorIntegration
 from .. import basic_diffs, html_render_diff, html_links_diff
@@ -271,9 +277,35 @@ class DiffHandler(BaseHandler):
                               'as the value for both `a` and `b` query '
                               'parameters.')
 
-        # TODO: Add caching of fetched URIs.
+        # Pop the per-URL hash params before building the diff cache key so
+        # they don't affect the key (the hash is used for validation, not
+        # content identity). They are still passed to the fetch below.
+        hashes = {param: query_params.pop(f'{param}_hash', None)
+                  for param in ('a', 'b')}
+
+        # Diff-result caching only applies to HTTP/HTTPS URLs. file:// URLs are
+        # development-only and their content can change without notice, so we
+        # skip caching for them. Requests that pass headers upstream (e.g.
+        # cookies) are also never cached, since the response may depend on
+        # header values that are not part of the cache key.
+        _http_schemes = ('http://', 'https://')
+        use_diff_cache = (urls['a'].startswith(_http_schemes)
+                          and urls['b'].startswith(_http_schemes)
+                          and 'pass_headers' not in query_params)
+
+        # --- Diff result cache (check before fetching upstream content) -----
+        if use_diff_cache:
+            cached_result = await get_cached_diff(differ, urls['a'], urls['b'],
+                                                  query_params)
+            if cached_result is not None:
+                cached_result['version'] = web_monitoring_diff.__version__
+                cached_result.setdefault('type', differ)
+                self.write(cached_result)
+                return
+
+        # Fetch both URLs, using the per-URL response cache where possible.
         requests = [self.fetch_diffable_content(url,
-                                                query_params.pop(f'{param}_hash', None),
+                                                hashes[param],
                                                 query_params)
                     for param, url in urls.items()]
         content = await asyncio.gather(*requests)
@@ -282,15 +314,23 @@ class DiffHandler(BaseHandler):
         with sentry_sdk.start_span(op='diff', name=f'diff.{differ}'):
             res = await self.diff(func, content[0], content[1], query_params)
 
+        # Store the diff result for future requests (HTTP/HTTPS only).
+        if use_diff_cache:
+            await cache_diff(differ, urls['a'], urls['b'], query_params, res)
+
         res['version'] = web_monitoring_diff.__version__
         # Echo the client's request unless the differ func has specified
-        # somethine else.
+        # something else.
         res.setdefault('type', differ)
         self.write(res)
 
     async def fetch_diffable_content(self, url, expected_hash, query_params):
         """
         Fetch and validate a content to diff from a given URL.
+
+        For HTTP/HTTPS URLs the response body and headers are cached so that
+        repeated requests for the same URL (e.g. when a user switches between
+        diff types) can be served without a new upstream request.
         """
         response = None
 
@@ -310,6 +350,26 @@ class DiffHandler(BaseHandler):
                               'Invalid URL for upstream content',
                               extra={'url': url})
         else:
+            # --- Response cache: serve from cache when available ------------
+            # Requests with passed-through headers are never served from (or
+            # stored in) the cache; see the diff cache note in `get()`.
+            if 'pass_headers' not in query_params:
+                cached = await get_cached_response(url)
+                if cached is not None:
+                    # Cached content still has to match the expected hash.
+                    if expected_hash:
+                        actual_hash = hashlib.sha256(cached.body).hexdigest()
+                        if actual_hash != expected_hash:
+                            raise PublicError(
+                                502,
+                                (f'Fetched content at "{url}" does not '
+                                 f'match hash "{expected_hash}".'),
+                                log_message='Could not fetch upstream content',
+                                extra={'type': 'HASH_MISMATCH',
+                                       'url': url,
+                                       'expected_hash': expected_hash,
+                                       'actual_hash': actual_hash})
+                    return cached
             # Include request headers defined by the query param
             # `pass_headers=HEADER_NAMES` in the upstream request. This is
             # useful for passing data like cookie headers. HEADER_NAMES is a
@@ -432,6 +492,13 @@ class DiffHandler(BaseHandler):
                                          'url': url,
                                          'expected_hash': expected_hash,
                                          'actual_hash': actual_hash})
+
+        # Store a freshly-fetched HTTP/HTTPS response in the cache so
+        # subsequent requests for the same URL are served faster.
+        if (response is not None
+                and url.startswith(('http://', 'https://'))
+                and 'pass_headers' not in query_params):
+            await cache_response(url, response)
 
         return response
 

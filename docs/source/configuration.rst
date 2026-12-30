@@ -81,3 +81,27 @@ These variables affect the behavior of the diff web server.
    Set to ``true`` to keep accepting diff requests even if the worker process pool crashes, and attempt to restart the pool automatically. By default, a pool crash causes the server to stop accepting requests.
 
    Default: unset (server does not restart a broken pool)
+
+.. envvar:: CACHE_REDIS_URL
+
+   Redis connection URL (e.g. ``redis://localhost:6379/0``) used to cache fetched HTTP responses and diff results. When unset, an in-memory cache is used instead and cached data is lost on restart.
+
+   Default: unset (in-memory cache)
+
+.. envvar:: CACHE_RESPONSE_EXPIRATION_SECONDS
+
+   How long a cached HTTP response body is considered fresh, in seconds. Set to ``0`` to disable response caching.
+
+   Default: ``3600`` (1 hour)
+
+.. envvar:: CACHE_DIFF_EXPIRATION_SECONDS
+
+   How long a cached diff result is considered fresh, in seconds. Set to ``0`` to disable diff result caching.
+
+   Default: ``86400`` (24 hours)
+
+.. envvar:: CACHE_MAX_SIZE
+
+   Maximum number of entries kept in the in-memory cache. Ignored when Redis is used.
+
+   Default: ``500``
