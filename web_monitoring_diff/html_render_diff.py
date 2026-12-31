@@ -92,6 +92,7 @@ block_level_tags = set([
     'th',
     'noscript',
     'canvas',
+    'label',
 
     # These are "transparent", which means they *can* be a block
     'a',
@@ -126,6 +127,9 @@ empty_tags = (*void_tags, 'iframe')
 # TODO: fork the tokenization part of lxml.html.diff and use this list!
 undiffable_content_tags = set([
     'datalist',  # Still HTML content, but we can’t really diff inside
+    # TODO: input should have a special token type to give it nicer treatment,
+    # probably by comparing `type`, `value`, and `placeholder` attributes.
+    'input',
     'math',
     'option',
     'rp',
@@ -134,7 +138,7 @@ undiffable_content_tags = set([
     'style',
     'svg',
     'template',
-    'textarea'
+    'textarea',
 ])
 
 # Elements that are not allowed to have our change elements as direct children
@@ -1338,7 +1342,7 @@ def merge_changes(change_chunks, doc, tag_type='ins'):
             name = chunk.split('>', 1)[0].split(None, 1)[0].strip('<>/')
             # Also treat `a` tags as block in this context, because they *can*
             # contain block elements, like `h1`, etc.
-            is_block = breaks_change_element(name)
+            is_block = name in block_level_tags
 
             if chunk[1] == '/':
                 if depth > 0:
@@ -1600,7 +1604,7 @@ def merge_change_groups(change_chunks, doc, tag_type=None):
             name = chunk.split('>', 1)[0].split(None, 1)[0].strip('<>/')
             # Also treat `a` tags as block in this context, because they *can*
             # contain block elements, like `h1`, etc.
-            is_block = breaks_change_element(name)
+            is_block = name in block_level_tags
 
             if chunk[1] == '/':
                 if depth > 0:
@@ -1952,7 +1956,7 @@ UPDATE_CONTRAST_SCRIPT = """
         // Update the text color of change elements to ensure a readable level
         // of contrast with the background color
         function parseColor (colorString) {
-            const components = colorString.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/);
+            const components = colorString.match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*(?:,\\s*(\\d+)\\s*)?\\)/);
             return {
                 red: Number(components[1]),
                 green: Number(components[2]),

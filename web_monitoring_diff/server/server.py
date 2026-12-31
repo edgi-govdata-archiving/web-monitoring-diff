@@ -1,3 +1,9 @@
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    ...
+
 from argparse import ArgumentParser
 import asyncio
 import codecs
@@ -6,7 +12,6 @@ import hashlib
 import inspect
 import functools
 import logging
-import mimetypes
 import os
 import pycurl
 import re
@@ -20,6 +25,9 @@ import tornado.ioloop
 import tornado.web
 import traceback
 import web_monitoring_diff
+from .mock_http import MockResponse
+from .errors import PublicError
+from .sentry import SentryProcessPoolExecutorIntegration
 from .. import basic_diffs, html_render_diff, html_links_diff
 from ..exceptions import UndiffableContentError, UndecodableContentError
 from ..utils import shutdown_executor_in_loop, Signal
@@ -37,13 +45,13 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Track errors with Sentry.io. It will automatically detect the `SENTRY_DSN`
-# environment variable. If not set, all its methods will operate conveniently
-# as no-ops.
-sentry_sdk.init(ignore_errors=[KeyboardInterrupt])
-# Tornado logs any non-success response at ERROR level, which Sentry captures
-# by default. We don't really want those logs.
-sentry_sdk.integrations.logging.ignore_logger('tornado.access')
+# Track errors/metrics/traces with Sentry. If the `SENTRY_DSN` environment
+# variable is not set, Sentry will be disabled.
+sentry_sdk.init(
+    ignore_errors=[KeyboardInterrupt],
+    integrations=[SentryProcessPoolExecutorIntegration()],
+    traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE') or '0'),
+)
 
 DIFFER_PARALLELISM = int(os.environ.get('DIFFER_PARALLELISM', 10))
 MAX_DIFFS_PER_WORKER = max(int(os.environ.get('MAX_DIFFS_PER_WORKER', 0)), 0)
@@ -90,39 +98,18 @@ XML_PROLOG_PATTERN = re.compile(
     b'<\\?xml\\s[^>]*encoding=[\'"]([^\'"]+)[\'"].*\\?>',
     re.IGNORECASE)
 
-MAX_BODY_SIZE = None
+MAX_BODY_SIZE = 10 * 1024 * 1024
 try:
-    MAX_BODY_SIZE = int(os.environ.get('DIFFER_MAX_BODY_SIZE', 0))
-    if MAX_BODY_SIZE < 0:
-        print('DIFFER_MAX_BODY_SIZE must be >= 0', file=sys.stderr)
+    MAX_BODY_SIZE = int(os.environ.get('DIFFER_MAX_BODY_SIZE', MAX_BODY_SIZE))
+    if MAX_BODY_SIZE <= 0:
+        print('DIFFER_MAX_BODY_SIZE must be > 0', file=sys.stderr)
         sys.exit(1)
 except ValueError:
     print('DIFFER_MAX_BODY_SIZE must be an integer', file=sys.stderr)
     sys.exit(1)
 
 
-class LimitedCurlAsyncHTTPClient(CurlAsyncHTTPClient):
-    """
-    A customized version of Tornado's CurlAsyncHTTPClient that adds support for
-    maximum response body sizes. The API is the same as that for Tornado's
-    SimpleAsyncHTTPClient: set ``max_body_size`` to an integer representing the
-    maximum number of bytes in a response body.
-    """
-    def initialize(self, max_clients=10, defaults=None, max_body_size=None):
-        self.max_body_size = max_body_size
-        defaults = defaults or {}
-        defaults['prepare_curl_callback'] = self.prepare_curl
-        super().initialize(max_clients=max_clients, defaults=defaults)
-
-    def prepare_curl(self, curl):
-        if self.max_body_size:
-            # NOTE: cURL's docs suggest this doesn't work if the server doesn't
-            # send a Content-Length header, but it seems to do just fine in
-            # tests. ¯\_(ツ)_/¯
-            curl.setopt(pycurl.MAXFILESIZE, self.max_body_size)
-
-
-HTTP_CLIENT = LimitedCurlAsyncHTTPClient
+HTTP_CLIENT = CurlAsyncHTTPClient
 if os.getenv('USE_SIMPLE_HTTP_CLIENT'):
     HTTP_CLIENT = None
 tornado.httpclient.AsyncHTTPClient.configure(HTTP_CLIENT,
@@ -131,78 +118,6 @@ tornado.httpclient.AsyncHTTPClient.configure(HTTP_CLIENT,
 
 def get_http_client():
     return tornado.httpclient.AsyncHTTPClient()
-
-
-class PublicError(tornado.web.HTTPError):
-    """
-    Customized version of Tornado's HTTP error designed for reporting publicly
-    visible error messages. Please always raise this instead of calling
-    `send_error()` directly, since it lets you attach a user-visible
-    explanation of what went wrong.
-
-    Parameters
-    ----------
-    status_code : int, default: 500
-        Status code for the response.
-    public_message : str, optional
-        Textual description of the error. This will be publicly visible in
-        production mode, unlike `log_message`.
-    log_message : str, optional
-        Error message written to logs and to error tracking service. Will be
-        included in the HTTP response only in debug mode. Same as the
-        `log_message` parameter to `tornado.web.HTTPError`, but with no
-        interpolation.
-    extra : dict, optional
-        Dict of additional keys and values to include in the error response.
-    """
-    def __init__(self, status_code=500, public_message=None, log_message=None,
-                 extra=None, **kwargs):
-        self.extra = extra or {}
-
-        if public_message is not None:
-            if 'error' not in self.extra:
-                self.extra['error'] = public_message
-
-            if log_message is None:
-                log_message = public_message
-
-        super().__init__(status_code, log_message, **kwargs)
-
-
-class MockRequest:
-    "An HTTPRequest-like object for local file:/// requests."
-    def __init__(self, url):
-        self.url = url
-
-
-class MockResponse:
-    "An HTTPResponse-like object for local file:/// requests."
-    def __init__(self, url, body, headers=None):
-        self.request = MockRequest(url)
-        self.body = body
-        self.headers = headers
-        self.error = None
-
-        if self.headers is None:
-            self.headers = {}
-
-        if 'Content-Type' not in self.headers:
-            self.headers.update(self._get_content_type_headers_from_url(url))
-
-    @staticmethod
-    def _get_content_type_headers_from_url(url):
-        # If the extension is not recognized, assume text/html
-        headers = {'Content-Type': 'text/html'}
-
-        content_type, content_encoding = mimetypes.guess_type(url)
-
-        if content_type is not None:
-            headers['Content-Type'] = content_type
-
-        if content_encoding is not None:
-            headers['Content-Encoding'] = content_encoding
-
-        return headers
 
 
 DEBUG_MODE = os.environ.get('DIFFING_SERVER_DEBUG', 'False').strip().lower() == 'true'
@@ -364,7 +279,9 @@ class DiffHandler(BaseHandler):
         content = await asyncio.gather(*requests)
 
         # Pass the bytes and any remaining args to the diffing function.
-        res = await self.diff(func, content[0], content[1], query_params)
+        with sentry_sdk.start_span(op='diff', name=f'diff.{differ}'):
+            res = await self.diff(func, content[0], content[1], query_params)
+
         res['version'] = web_monitoring_diff.__version__
         # Echo the client's request unless the differ func has specified
         # somethine else.
@@ -408,8 +325,15 @@ class DiffHandler(BaseHandler):
 
             try:
                 client = get_http_client()
-                response = await client.fetch(url, headers=headers,
-                                              validate_cert=VALIDATE_TARGET_CERTIFICATES)
+                with sentry_sdk.start_span(op='http.client') as span:
+                    span.set_data('http.request.method', 'GET')
+                    span.set_data('url', url)
+
+                    response = await client.fetch(url, headers=headers,
+                                                  validate_cert=VALIDATE_TARGET_CERTIFICATES)
+
+                    span.set_data('http.response.status_code', response.code)
+                    span.set_data('http.response_content_length', response.headers.get('content-length'))
             except ValueError as error:
                 raise PublicError(400, str(error))
             # Only raised by the simple client and not by the cURL client.
@@ -449,8 +373,8 @@ class DiffHandler(BaseHandler):
                                       str(error),
                                       'Invalid URL for cURL',
                                       extra={'url': url})
-                # TODO: raise a nicer error from LimitedCurlAsyncHTTPClient
-                elif error.errno == pycurl.E_FILESIZE_EXCEEDED:
+                elif (error.errno == pycurl.E_FILESIZE_EXCEEDED
+                      or error.errno == pycurl.E_WRITE_ERROR):
                     raise PublicError(502,
                                       f'Upstream response too big for "{url}"'
                                       f'(max: {client.max_body_size} bytes)',
@@ -526,7 +450,6 @@ class DiffHandler(BaseHandler):
             self.settings['remaining_diffs_for_executor'] = MAX_DIFFS_PER_WORKER * DIFFER_PARALLELISM
         executor = self.get_diff_executor(reset=reset)
 
-        # executor = self.get_diff_executor()
         loop = asyncio.get_running_loop()
         for attempt in range(tries):
             try:
@@ -651,15 +574,24 @@ def _extract_encoding(headers, content):
     if encoding:
         encoding = encoding.strip()
     if not encoding and content:
-        # try to identify encoding using chardet. Use up to 18kb of the
-        # content for detection. Its not necessary to use the full content
-        # as it could be huge. Also, if you use too little, detection is not
-        # accurate.
-        detected = chardet.detect(content[:18432])
-        if detected:
-            detected_encoding = detected.get('encoding')
-            if detected_encoding:
-                encoding = detected_encoding.lower()
+        with sentry_sdk.start_span(op='encoding.chardet', name='Chardet') as span:
+            # try to identify encoding using chardet. Use up to 18kb of the
+            # content for detection. Its not necessary to use the full content
+            # as it could be huge. Also, if you use too little, detection is
+            # not accurate.
+            detected = chardet.detect(content[:18432])
+            if detected:
+                detected_encoding = detected.get('encoding')
+                if detected_encoding:
+                    encoding = detected_encoding.lower()
+            span.set_data('charset', encoding)
+            span.set_data('bytes', min(len(content), 18432))
+
+        logger.info(f'Sniffed character encoding w/ Chardet: "{encoding}"')
+        sentry_sdk.metrics.count('encoding.chardet', 1, attributes={
+            'charset': encoding,
+            'content-type': content_type,
+        })
 
     # Handle common mistakes and errors in encoding names
     if encoding == 'iso-8559-1':
@@ -672,6 +604,7 @@ def _extract_encoding(headers, content):
     try:
         codecs.lookup(encoding)
     except (LookupError, ValueError, TypeError):
+        logger.warning('Found invalid character encoding: "%s"', encoding)
         encoding = 'utf-8'
     return encoding
 
@@ -754,7 +687,8 @@ def caller(func, a, b, **query_params):
                 raise KeyError("{} requires a parameter {} which was not "
                                "provided in the query"
                                "".format(func.__name__, name))
-    return func(**kwargs)
+    with sentry_sdk.start_span(op='diff.call', name=f'diff.call.{func.__name__}'):
+        return func(**kwargs)
 
 
 class IndexHandler(BaseHandler):

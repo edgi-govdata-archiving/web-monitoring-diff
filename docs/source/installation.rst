@@ -52,15 +52,41 @@ Installation
 
   .. code-block:: bash
 
-      pip install .[server,dev] --no-binary lxml
+      pip install ".[server,dev]" --no-binary lxml
 
-3. **(Optional) Install experimental diffs.** Some additional types of diffs are considered “experimental” — they may be new and still have lots of edge cases, may not be publicly available via PyPI or another package server, or may have any number of other issues. To install them, run:
+3. **(Optional) Install experimental diffs.** Some additional types of diffs are considered “experimental” — they may be new and still have lots of edge cases, may not be publicly available via PyPI or another package server, or may have any number of other issues. Because they are not available via public package indexes you’ll need to install them manually.
+
+  To install via Pip, run:
 
   .. code-block:: bash
 
+    curl -O 'https://raw.githubusercontent.com/edgi-govdata-archiving/web-monitoring-diff/refs/heads/main/requirements-experimental.txt'
     pip install -r requirements-experimental.txt
+
+  If using a different package manager, check the `requirements-experimental.txt file <https://github.com/edgi-govdata-archiving/web-monitoring-diff/blob/main/requirements-experimental.txt>`_ and install each of the listed packages.
+
+4. **(Optional) Install cChardet.** If you are using the diff *server* and want high-performance character encoding detection, install `cchardet`_.
+
+  .. code-block:: bash
+
+    pip install cchardet
+
+  **Chardet licensing concerns:** If ``cchardet`` is not installed, the server will fall back to using ``chardet``. Version 7 of Chardet caused some controversy by changing its license without consulting earlier contributors. It was also a complete re-write using an LLM. Web-monitoring-diff attempts to be compatible with whatever version of Chardet you choose to use, but that also means most tools will automatically install the newest version.
+
+  If you’d like to install the server with a version of Chardet from before the licensing controversy, you can run:
+
+  .. code-block:: bash
+
+    pip install 'web-monitoring-diff[server]' 'chardet <7' --no-binary lxml
+
+  Or if you’ve already installed the server and want to adjust Chardet later:
+
+  .. code-block:: bash
+
+    pip install 'chardet <7'
 
 
 .. _pyenv: https://github.com/pyenv/pyenv
 .. _conda: https://docs.conda.io/en/latest/
 .. _Homebrew: https://brew.sh/
+.. _cchardet: https://pypi.org/project/cchardet

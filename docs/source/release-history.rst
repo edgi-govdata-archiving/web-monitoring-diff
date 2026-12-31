@@ -2,16 +2,105 @@
 Release History
 ===============
 
-In Development
---------------
+Version 0.3.0 (2026-11-12)
+--------------------------
+
+This release includes a handful of small fixes, but is mostly a compatibility update, including official support for Python 3.15, newer versions of Tornado, and cleaning up some deprecation warnings from newer versions of other dependencies of *web-monitoring-diff*.
+
+
+Breaking Changes
+^^^^^^^^^^^^^^^^
+
+- The ``DIFFER_MAX_BODY_SIZE`` environment variable now actually defaults to 10 MB. This is how it has always been documented, but is not how it previously behaved. It previously defaulted to no limit at all, and setting a value of ``0`` also previously indicated no limit. There is now *always* a limit, and if this environment variable is set, it must be greater than 0. (:issue:`256`)
+
+
+Features
+^^^^^^^^
+
+- Officially support Python 3.15. (:issue:`257`)
+- We now publish an ``edge`` tag on `Docker Hub <https://hub.docker.com/r/envirodgi/web-monitoring-diff>`_ that reflects the latest commit on the ``main`` branch. If you use the Docker images for this project, the following tags are now available:
+
+  - ``:v1.2.3`` versioned tags for releases and pre-releases.
+  - ``:latest`` for the latest versioned release (not pre-releases).
+  - ``:edge`` for the latest commit on the ``main`` branch. We try our best to keep this in working shape, but it is not guaranteed to be stable.
+  - ``:<commit-sha>`` for all of the above, and occasional other arbitrary builds.
+
+  (:issue:`265`)
+
+
+Fixes
+^^^^^
+
+- Support newer Chardet versions. There’s been a lot of controversy about Chardet v7, and if you’d like to make sure you’re using an earlier version, check the :doc:`install instructions <installation>` for guidance. (:issue:`251`)
+- Support Tornado v6.5.9 and newer. We had some subtle bugs caused by security fixes in newer Tornado releases. (:issue:`256`)
+- Fix deperecation warnings when used with recent versions of BeautifulSoup. (:issue:`264`)
+- In ``html_diff_render``, changes in ``<label>`` elements now render better. (:issue:`270`)
+
+
+Docs & Internals
+^^^^^^^^^^^^^^^^
+
+- During development, the diff server automatically loads configuration from a `.env` file if present. (:issue:`247`)
+- Move mock request/response classes into a separate submodule of `server`. (:issue:`226`)
+- Switched linting from Flake8 to Ruff. (:issue:`249`)
+
+
+New Contributors
+^^^^^^^^^^^^^^^^
+
+- `@Rajdeep0511 <https://github.com/Rajdeep0511>`_
+
+
+Version 0.2.0 (2026-03-16)
+--------------------------
+
+Current versions of Python (3.10.x through 3.15.0a7) are finally supported in this release of web-monitoring-diff! Please note this release also requires Python 3.10.0 at a minimum.
+
+There are number of other notable changes and new features:
+
+
+Breaking Changes
+^^^^^^^^^^^^^^^^
+
+- The minimum required version of Python is now v3.10.0.
+
+- Sentry-sdk v2.x is required for the *server* module. Make sure this is compatible with other packages you are using, and if you are self-hosting your Sentry server, make sure it is compatible as well.
+
+- cChardet is now optional. In prior releases, the *server* module required cChardet, an extremely fast and accurate package for detecting text encoding. However, cChardet is not actively maintained and, does not support Python 3.11 and newer, and could be hard to install on some systems. By default, web-monitoring-diff now uses a slower, better-supported version of chardet, but will automatically use cChardet if you install it alongside web-monitoring-diff.
+
+
+Features
+^^^^^^^^
+
+- Use the new ``MAX_DIFFS_PER_WORKER`` environment variable to restart worker processes that perform the actual diffs in the diff server.
+
+  When set to a positive integer, the server will restart a worker processes after it has performed this many diffs (the number of workers can be controlled with ``DIFFER_PARALLELISM``, which is not new). If ``0`` or not set, workers will only be restarted if they crash. Setting this appropriately can help keep resources within limits and prevent eventual hangs or crashes. (:issue:`210`)
+
+
+Fixes
+^^^^^
 
 - Fix XML prolog detection in diff server. This could occasionally have inferred character encoding in an XML document that was inaccurate. (:issue:`209`)
 
-- Add ``MAX_DIFFS_PER_WORKER`` environment variable for diff server configuration. When set to a positive integer, a worker process that handles running the actual diff will be restarted after running this many diffs (the number of workers can be controlled with ``DIFFER_PARALLELISM``, which is not new). If ``0`` or not set, workers will only be restarted if they crash. Setting this appropriately can help keep resources within limits and prevent eventual hangs or crashes. (:issue:`210`)
 
-- The diff server now requires Sentry 2.x for error tracking.
+Docs & Internals
+^^^^^^^^^^^^^^^^
 
-- The minimum required Python version is now 3.10.
+- The documentation now has a :doc:`“configuration” page <configuration>` that describes all the environment variables you can use to configure the various diff algorithms and the server. (:issue:`231`)
+
+- Package metadata is now managed using the modern `pyproject.toml` format. (:issue:`224`)
+
+- The Docker image (https://hub.docker.com/r/envirodgi/web-monitoring-diff) now includes standardized labels from OCI (Open Containers Initiative). (:issue:`227`)
+
+
+New Contributors
+^^^^^^^^^^^^^^^^
+
+- `aaxis-em <https://github.com/aaxis-em>`_
+
+- `Beckett Frey <https://github.com/BeckettFrey>`_
+
+- `Derzan Chiang <https://github.com/MiTo0o>`_
 
 
 Version 0.1.7 (2025-10-06)

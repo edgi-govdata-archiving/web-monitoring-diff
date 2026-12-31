@@ -6,7 +6,7 @@ on:
       - opened
       - reopened
       - transferred
-  pull_request:
+  pull_request_target:
     types:
       - opened
       - reopened
@@ -16,7 +16,7 @@ jobs:
     name: Add to project
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/add-to-project@v1.0.2
+      - uses: actions/add-to-project@f2c1f1fa649a891be84948ea89b5dfba1526ef05 # v2.0.1
         with:
           project-url: https://github.com/orgs/edgi-govdata-archiving/projects/32
           github-token: ${{ secrets.ADD_TO_PROJECT_PAT }}
