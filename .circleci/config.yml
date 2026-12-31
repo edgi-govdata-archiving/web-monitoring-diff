@@ -1,5 +1,8 @@
 version: 2.1
 
+orbs:
+  docker: circleci/docker@4.0.2
+
 parameters:
   # Version of Python to use for jobs that don't have a specific setting.
   # Basically, for everything but tests.
@@ -170,6 +173,7 @@ jobs:
       - when:
           condition: << pipeline.git.branch == pipeline.parameters.edge-branch >>
           steps:
+            - checkout
             - run:
                 name: Publish :edge Tag
                 command: |
@@ -177,6 +181,11 @@ jobs:
                     "${DOCKER_IMAGE}:${CIRCLE_SHA1}" \
                     "${DOCKER_IMAGE}:edge"
                   docker push "${DOCKER_IMAGE}:edge"
+            - docker/update_description:
+                image: << pipeline.parameters.docker-image >>
+                readme: DOCKERHUB.md
+                docker_username: DOCKER_USER
+                docker_password: DOCKER_PASS
       - when:
           condition: << pipeline.git.tag starts-with "v" >>
           steps:
