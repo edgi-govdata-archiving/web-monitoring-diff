@@ -6,7 +6,7 @@
 # We separate them out so that the final `release` image can layer on top of
 # this one without needing compiler-related packages.
 ##
-FROM python:3.15.1-slim-trixie AS base
+FROM python:3.15.3-slim-trixie AS base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libxml2 \
